@@ -21,5 +21,5 @@ jobs:
         with:
           python-version: '3.12'
       - run: pip install -r requirements.txt
-      - run: python -m py_compile config.py storage.py collector/agent.py collector/forensic_capture.py api/app.py
+      - run: python -m py_compile config.py storage.py alerts.py collector/agent.py collector/forensic_capture.py api/app.py
       - run: PYTHONPATH=. pytest -q

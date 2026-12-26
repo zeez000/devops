@@ -5,9 +5,10 @@ After=network.target
 [Service]
 Type=simple
 User=__USER__
+SupplementaryGroups=systemd-journal
 WorkingDirectory=__PROJECT_DIR__
 ExecStart=__PROJECT_DIR__/.venv/bin/python __PROJECT_DIR__/collector/agent.py
-Restart=on-failure
+Restart=always
 RestartSec=3
 Environment=PYTHONUNBUFFERED=1
 

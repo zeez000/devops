@@ -93,7 +93,7 @@ systemctl status linux-digital-detective-api
 
 ## Configuration
 
-Copy values from `.env.example` into your shell environment or service configuration. Important settings include thresholds, polling interval, monitored service/port, JSONL rotation limits, forensic cooldown, and forensic snapshot retention.
+Run `cp .env.example .env` and edit it. Both the agent and the API read it at startup. Set `LDD_ALERT_WEBHOOK` for alerts and `LDD_PASSWORD` for a login. Important settings include thresholds, polling interval, monitored service/port, JSONL rotation limits, forensic cooldown, and forensic snapshot retention.
 
 ## Project map
 
