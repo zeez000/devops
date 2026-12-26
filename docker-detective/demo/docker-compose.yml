@@ -1,0 +1,76 @@
+# Containers that fail on purpose. Start:  docker compose -f demo/docker-compose.yml up -d
+# Clean up:                               docker compose -f demo/docker-compose.yml down
+name: crime-scene
+
+x-python: &python
+  image: python:3.12-slim
+  environment: &env
+    PYTHONUNBUFFERED: "1"
+
+services:
+  healthy-web:
+    <<: *python
+    command: python -m http.server 8000
+
+  memory-leak:
+    <<: *python
+    mem_limit: 96m
+    memswap_limit: 96m
+    command:
+      - python
+      - -c
+      - |
+        import time
+        print("Loading customer export")
+        rows = []
+        while True:
+            rows.append(bytearray(2_000_000))
+            print(f"{len(rows) * 2} MB of rows in memory")
+            time.sleep(1)
+
+  database:
+    <<: *python
+    command:
+      - python
+      - -c
+      - |
+        import time
+        print("Starting database")
+        time.sleep(4)
+        print("FATAL: data was written by a newer version, cannot start")
+        raise SystemExit(1)
+
+  orders-api:
+    <<: *python
+    restart: on-failure:6
+    command:
+      - python
+      - -c
+      - |
+        import socket, time
+        print("Starting orders API")
+        time.sleep(6)
+        try:
+            socket.create_connection(("database", 5432), timeout=2)
+        except OSError as error:
+            print(f"FATAL: could not connect to database:5432: {error}")
+            raise SystemExit(1)
+
+  missing-package:
+    <<: *python
+    command: python -c "import flask"
+
+  # Compose stops at this one's error, so it has to come last.
+  typo:
+    <<: *python
+    command: pyhton app.py
+    depends_on: [healthy-web, memory-leak, database, orders-api, missing-package, stuck-worker]
+
+  stuck-worker:
+    <<: *python
+    command: python -m http.server 8000
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:9999')"]
+      interval: 3s
+      timeout: 2s
+      retries: 2
