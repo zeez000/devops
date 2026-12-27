@@ -74,6 +74,10 @@ if not LOCAL:
               "t-stop-postgres": ["-e", "POSTGRES_PASSWORD=x", "postgres:17-alpine"]}
 
 
+# Fast crashes and restarts are where Docker's own timing gets untidy.
+FAST = [f"t-fast-{n}" for n in range(30)]
+
+
 def cases() -> dict[str, list[dict]]:
     found: dict[str, list[dict]] = {}
     for case in api("overview")["cases"]:
@@ -82,7 +86,7 @@ def cases() -> dict[str, list[dict]]:
 
 
 def main() -> None:
-    names = [*CRASHES, *STOPS, "t-gap", "t-heals"]
+    names = [*CRASHES, *STOPS, *FAST, "t-gap", "t-heals"]
     docker("rm", "-f", *names, check=False)
     api("login", {"password": os.environ["DD_PASSWORD"]})
     for name, (_, args) in CRASHES.items():
@@ -91,7 +95,10 @@ def main() -> None:
         docker("run", "-d", "--name", name, *args)
     docker("run", "-d", "--name", "t-heals", "--restart", "on-failure", PY, "python", "-c",
            "import os, time\nif os.path.exists('/ok'): time.sleep(999)\nopen('/ok', 'w'); raise ValueError('first try')")
-    time.sleep(8)
+    for name in FAST:
+        docker("run", "-d", "--name", name, "--restart", "on-failure:3", PY, "sh", "-c",
+               'n=0; [ -f /n ] && read n < /n; echo $((n+1)) > /n; echo "ValueError: run $n"; exit 1')
+    time.sleep(10)
     docker("stop", *STOPS)
 
     # The connection to Docker breaks, a container dies meanwhile, the connection returns.
@@ -99,7 +106,7 @@ def main() -> None:
     docker("run", "-d", "--name", "t-gap", PY, "python", "-c", "import flask")
 
     wanted = {name: code for name, (code, _) in CRASHES.items() if code} | {
-        "t-gap": "missing-module", "t-heals": "app-error"}
+        "t-gap": "missing-module", "t-heals": "app-error"} | dict.fromkeys(FAST, "app-error")
     deadline = time.time() + 120
     while time.time() < deadline:
         found = cases()
@@ -120,7 +127,11 @@ def main() -> None:
             print(f"WRONG {name}: opened a case: {found[name][0]['title']}")
         else:
             print(f"ok    {name}: no case, as it should be")
+    fast = [api(f"cases/{found[n][0]['id']}") for n in FAST if n in found]
     checks = {
+        "every fast restart is counted": [c["count"] for c in fast] == [4] * len(FAST),
+        "evidence holds only its own run": all(
+            [line.split(" ", 1)[1] for line in c["evidence"]["logs"]] == ["ValueError: run 0"] for c in fast),
         "a crash loop is one case": found["t-loop"][0]["loop"] == 1 and found["t-loop"][0]["count"] == 5,
         "a healed container is recovered": found["t-heals"][0]["status"] == "recovered",
         "no crash was counted twice": all(found[n][0]["count"] == 1 for n in ("t-segfault", "t-gap", "t-typo") if n in found),

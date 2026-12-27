@@ -15,6 +15,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 
 import docker
+import requests
 from docker.errors import APIError, DockerException, NotFound
 
 from . import alerts, rules
@@ -26,6 +27,8 @@ REMOVED = "The container was removed"
 CATCH_UP = 24 * 3600   # how far back to look for deaths after starting
 LOOP_WINDOW, LOOP_DEATHS = 300, 3
 STOP_MEMORY = 600      # a stop request older than this does not explain a death
+LOG_RETRIES = (0.7, 2.0)  # Docker may announce a death before the log is fully written
+EVENT_TRIES = 5
 GONE_AFTER = 24 * 3600 # close a case when its container has not existed for this long
 WANTED_EVENTS = ["start", "kill", "oom", "die", "destroy", "health_status"]
 STOP_SIGNALS = {"SIGHUP": 1, "SIGINT": 2, "SIGQUIT": 3, "SIGKILL": 9, "SIGTERM": 15}
@@ -92,7 +95,7 @@ class Watcher:
         self.history: dict[str, deque] = defaultdict(lambda: deque(maxlen=HISTORY))
         self.last_cpu: dict[str, dict] = {}
         self.signals: dict[str, list[tuple[int, float]]] = defaultdict(list)
-        self.started: dict[str, float] = {}
+        self.ended: dict[str, float] = {}  # last death of each container
         self.unhealthy: set[str] = set()  # already reported, until they get better
         self.first_look = True
         self.lock = threading.Lock()
@@ -100,8 +103,10 @@ class Watcher:
         self.containers: list[dict] = []
         self._settled: dict[str, tuple] = {}  # stopped containers already looked at
         self.pool = ThreadPoolExecutor(max_workers=6, thread_name_prefix="detective")
+        self.samplers = ThreadPoolExecutor(max_workers=6, thread_name_prefix="sampler")
         self.events = None
         self.last_event = 0.0
+        self.failed_event = (0.0, 0)  # (its time, how often it failed)
 
     # --- running -----------------------------------------------------------
     def start(self) -> None:
@@ -115,7 +120,8 @@ class Watcher:
                 self.events.close()
             except Exception:
                 pass
-        self.pool.shutdown(wait=False, cancel_futures=True)
+        for pool in (self.pool, self.samplers):
+            pool.shutdown(wait=False, cancel_futures=True)
 
     def _event_loop(self) -> None:
         lost = False
@@ -130,7 +136,17 @@ class Watcher:
                 for event in self.events:
                     try:
                         self.on_event(event)
+                    except (requests.RequestException, OSError):
+                        # Docker went away in the middle of this event. Reconnect, and
+                        # because it was not marked as done, Docker will send it again.
+                        at = event.get("timeNano", 0)
+                        tries = self.failed_event[1] + 1 if self.failed_event[0] == at else 1
+                        self.failed_event = (at, tries)
+                        if tries < EVENT_TRIES:
+                            raise
+                        self._event_done(event)
                     except Exception as exc:
+                        self._event_done(event)
                         print(f"[watch] could not handle an event: {type(exc).__name__}: {exc}")
             except Exception as exc:
                 if not lost and not self.stopping.is_set():
@@ -170,13 +186,9 @@ class Watcher:
         actor = event.get("Actor") or {}
         cid, attributes = actor.get("ID", ""), actor.get("Attributes") or {}
         at = event.get("timeNano", 0) / 1e9 or float(event.get("time", 0))
-        # Ask again from just after this event if the stream breaks.
-        self.last_event = max(self.last_event, at + 1e-6)
-
         if action == "start":
             self.signals.pop(cid, None)
             self.oom_seen.pop(cid, None)
-            self.started[cid] = at
             self._remember_setup(cid, at)
         elif action == "kill":
             self.signals[cid].append((int(attributes.get("signal") or 9), at))
@@ -187,9 +199,15 @@ class Watcher:
         elif action.startswith("health_status") and action.endswith("unhealthy"):
             self._report_unhealthy(cid, at)
         elif action == "destroy":
-            for memory in (self.history, self.last_cpu, self.signals, self.oom_seen, self._settled, self.started):
+            for memory in (self.history, self.last_cpu, self.signals, self.oom_seen, self._settled, self.ended):
                 memory.pop(cid, None)
             self.unhealthy.discard(cid)
+        self._event_done(event)
+
+    def _event_done(self, event: dict) -> None:
+        """If the stream breaks, ask Docker for everything after this event."""
+        at = event.get("timeNano", 0) / 1e9 or float(event.get("time", 0))
+        self.last_event = max(self.last_event, at + 1e-6)
 
     def _guard(self, job, *args) -> None:
         try:
@@ -221,12 +239,19 @@ class Watcher:
         key = f"{cid}|{at:.1f}"
         # The same death as the regular look would name it:
         finished = parse_time(state.get("FinishedAt"))
-        if abs(finished - at) < 1 and not self.store.claim_death(
+        # (A fast restart loop may already have moved on: then this time belongs to a later
+        # death, which must stay free for its own event.)
+        ours = self.ended.get(cid, 0) < finished <= at
+        if ours and not self.store.claim_death(
                 self._key(cid, state), identity_of(labels, name)[0] + "#seen", at):
             return
         # Stops that someone asked for must not add up to a "restart loop".
         counted_as = identity_of(labels, name)[0] + ("#stopped" if facts["signals"] else "")
-        began = self.started.pop(cid, 0) or parse_time(state.get("StartedAt"))
+        # The log of this run begins after the previous death. The "start" event is no use
+        # here: Docker can send it after a fast container has already written its log.
+        began = parse_time(state.get("StartedAt"))
+        began = max(began - 1 if 0 < began <= at else 0, self.ended.get(cid, 0))
+        self.ended[cid] = at
         if self.store.claim_death(key, counted_as, at):
             self.pool.submit(self._guard, self._investigate, cid, info, name, labels,
                              attributes.get("image", ""), facts, samples, at, "", began)
@@ -252,7 +277,7 @@ class Watcher:
         listed = self.client.api.containers(all=True)
         now = time.time()
         running = [c for c in listed if c["State"] == "running"]
-        latest = dict(zip([c["Id"] for c in running], self.pool.map(self._sample, [c["Id"] for c in running])))
+        latest = dict(zip([c["Id"] for c in running], self.samplers.map(self._sample, [c["Id"] for c in running])))
 
         shown = []
         for item in listed:
@@ -280,10 +305,10 @@ class Watcher:
 
     def _forget_removed(self, existing: set[str], now: float) -> None:
         """Normally "destroy" events do this, but events can be missed."""
-        for memory in (self.history, self.last_cpu, self._settled, self.signals, self.started):
+        for memory in (self.history, self.last_cpu, self._settled, self.signals, self.ended):
             for cid in [c for c in list(memory) if c not in existing]:
                 last = self.history.get(cid)
-                if (not last or now - last[-1][0] > 60) and now - self.started.get(cid, 0) > 60:
+                if (not last or now - last[-1][0] > 60) and now - self.ended.get(cid, 0) > 60:
                     memory.pop(cid, None)
 
     def _sample(self, cid: str) -> dict:
@@ -397,7 +422,7 @@ class Watcher:
         started = began or parse_time((info.get("State") or {}).get("StartedAt"))
         if started > at:  # already restarted: this is the start of the next run
             started = 0
-        logs, note = ([], "") if start_error else self._logs(cid, started, at)
+        logs, note = ([], "") if start_error else self._settled_logs(cid, started, at)
         if not logs and not start_error and (host.get("AutoRemove") or not info):
             note = f"{REMOVED} before its log could be read."  # started with --rm
         verdict = rules.explain(rules.Facts(
@@ -445,6 +470,19 @@ class Watcher:
             if verdict.severity != "low" and time.time() - at < 600:
                 alerts.send(self.settings, case, "looping" if loop else news)
 
+    def _settled_logs(self, cid: str, started: float, ended: float) -> tuple[list[str], str]:
+        lines, note = self._logs(cid, started, ended)
+        for pause in LOG_RETRIES:
+            if time.time() - ended > 10 or note.startswith(REMOVED):
+                break
+            time.sleep(pause)
+            later, later_note = self._logs(cid, started, ended)
+            if len(later) >= len(lines) and not later_note.startswith(REMOVED):
+                lines, note = later, later_note
+            if lines:
+                break
+        return lines, note
+
     def _logs(self, cid: str, started: float, ended: float) -> tuple[list[str], str]:
         try:
             # A quick restart may already be writing the next log, so ask for this run only.
@@ -465,8 +503,8 @@ class Watcher:
                 at = parse_time(stamp)
             except ValueError:
                 at, text = 0, line
-            if at and ((started and at < started - 0.01) or (ended and at > ended + 0.5)):
-                continue  # from an earlier or later run
+            if at and ((started and at < started - 0.01) or (ended and at > ended + 0.1)):
+                continue  # from an earlier or later run (Docker waits 0.1 s before a restart)
             text = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", text)[:2000]
             lines.append(f"{at:.3f} {rules.hide_secrets(text)}")
         return lines, "" if lines else "The container wrote nothing to its log."

@@ -3,9 +3,11 @@ import time
 from datetime import datetime, timezone
 
 import pytest
+import requests
 from fastapi.testclient import TestClient
 
 from detective import alerts
+from detective import watcher as watcher_module
 from detective.app import create_app
 from detective.config import Settings
 from detective.rules import Facts, explain
@@ -269,3 +271,56 @@ def test_who_is_who():
     assert identity_of(compose, "shop-api-1")[0] == "shop/api/1"
     assert identity_of({**compose, "com.docker.compose.oneoff": "True"}, "shop-api-run-1a")[0] == "shop-api-run-1a"
     assert identity_of({"com.docker.swarm.task.name": "shop_api.2.x8f"}, "shop_api.2.x8f")[1] == "shop_api.2"
+
+
+def test_a_log_that_arrives_late_is_waited_for(settings, store, monkeypatch):
+    monkeypatch.setattr(watcher_module, "LOG_RETRIES", (0, 0))
+    details, now = info(), time.time()
+    details["State"].update(StartedAt=stamp(-1), FinishedAt=stamp(0))
+    fake = FakeDocker(details)
+    answers = [b"", b"", f"{stamp(0)} ModuleNotFoundError: No module named 'x'\n".encode()]
+    fake.logs = lambda cid, **_: answers.pop(0)
+    watcher = Watcher(settings, store, connect=lambda: fake)
+    watcher.on_event({"Action": "die", "timeNano": int(now * 1e9),
+                      "Actor": {"ID": "c" * 64, "Attributes": {"exitCode": "1", "name": "app"}}})
+    watcher.pool.shutdown(wait=True)
+    assert store.cases()[0]["code"] == "missing-module"
+
+
+def test_event_that_failed_on_a_lost_connection_is_asked_for_again(settings, store):
+    fake = FakeDocker(info())
+    watcher = Watcher(settings, store, connect=lambda: fake)
+    die = {"Action": "die", "timeNano": 100 * 10**9,
+           "Actor": {"ID": "c" * 64, "Attributes": {"exitCode": "139", "name": "app"}}}
+
+    def broken(cid):
+        raise requests.ConnectionError
+    working, fake.inspect_container = fake.inspect_container, broken
+    with pytest.raises(requests.ConnectionError):
+        watcher.on_event(die)
+    assert watcher.last_event == 0
+    fake.inspect_container = working
+    watcher.on_event(die)
+    watcher.pool.shutdown(wait=True)
+    assert watcher.last_event > 100 and [c["code"] for c in store.cases()] == ["segfault"]
+
+
+def test_log_written_before_the_start_event_belongs_to_this_run(settings, store):
+    fake = FakeDocker(info(), b"1970-01-01T00:01:05Z ModuleNotFoundError: No module named 'x'\n")
+    watcher = Watcher(settings, store, connect=lambda: fake)
+    for action, at in (("start", 70), ("die", 100)):  # Docker sent "start" 10 seconds late
+        watcher.on_event({"Action": action, "timeNano": at * 10**9,
+                          "Actor": {"ID": "c" * 64, "Attributes": {"exitCode": "1", "name": "app"}}})
+    watcher.pool.shutdown(wait=True)
+    assert store.cases()[0]["code"] == "missing-module"
+
+
+def test_every_death_in_a_fast_loop_is_counted(settings, store):
+    details = info()
+    details["State"]["FinishedAt"] = "1970-01-01T00:01:40.5Z"  # Docker is already at the third death
+    watcher = Watcher(settings, store, connect=lambda: FakeDocker(details, b"1970-01-01T00:01:40Z ValueError: x\n"))
+    for at in (100.0, 100.25, 100.501):
+        watcher.on_event({"Action": "die", "timeNano": int(at * 1e9),
+                          "Actor": {"ID": "c" * 64, "Attributes": {"exitCode": "1", "name": "app"}}})
+    watcher.pool.shutdown(wait=True)
+    assert sum(c["count"] for c in store.cases()) == 3
