@@ -1,5 +1,6 @@
 import json
 import time
+from datetime import datetime, timezone
 
 import pytest
 from fastapi.testclient import TestClient
@@ -9,7 +10,7 @@ from detective.app import create_app
 from detective.config import Settings
 from detective.rules import Facts, explain
 from detective.store import Store
-from detective.watcher import Watcher, describe_changes, parse_time
+from detective.watcher import Watcher, describe_changes, identity_of, parse_time
 
 
 class NoDocker:
@@ -180,3 +181,91 @@ def test_replayed_event_after_a_regular_look_is_not_counted_twice(settings, stor
                       "Actor": {"ID": "c" * 64, "Attributes": {"exitCode": "1", "name": "app"}}})
     watcher.pool.shutdown(wait=True)
     assert [c["count"] for c in store.cases()] == [1]
+
+
+def test_restarting_by_hand_is_not_a_loop(settings, store):
+    details = info()
+    watcher = Watcher(settings, store, connect=lambda: FakeDocker(details, b"1970-01-01T00:01:39Z ValueError: x\n"))
+
+    def event(action, at, **attributes):
+        watcher.on_event({"Action": action, "timeNano": int(at * 1e9),
+                          "Actor": {"ID": "c" * 64, "Attributes": {"name": "app", **attributes}}})
+    for at in (10, 20, 30):
+        event("kill", at, signal="15")
+        event("die", at + 1, exitCode="143")
+    event("die", 100, exitCode="1")
+    watcher.pool.shutdown(wait=True)
+    assert [(c["count"], c["loop"]) for c in store.cases()] == [(1, 0)]
+
+
+def test_an_old_stop_request_does_not_excuse_a_crash(settings, store):
+    details = info()
+    watcher = Watcher(settings, store, connect=lambda: FakeDocker(details))
+    for action, at, extra in (("kill", 1000, {"signal": "15"}), ("die", 9000, {"exitCode": "139"})):
+        watcher.on_event({"Action": action, "timeNano": int(at * 1e9), "Actor": {"ID": "c" * 64, "Attributes": extra}})
+    watcher.pool.shutdown(wait=True)
+    assert store.cases()[0]["code"] == "segfault"
+
+
+def listing(state="running", status="Up 5 minutes"):
+    return {"Id": "c" * 64, "Names": ["/app"], "Labels": {}, "State": state, "Status": status, "Created": 0}
+
+
+def test_unhealthy_before_we_started_is_found_once(settings, store):
+    details = info()
+    details["State"]["Health"] = {"FailingStreak": 3, "Log": [{"Output": "refused"}]}
+    fake = FakeDocker(details, others=[listing(status="Up 5 minutes (unhealthy)")])
+    for _ in range(2):  # the second one stands for a restart of Docker Detective
+        watcher = Watcher(settings, store)
+        watcher.client = fake
+        watcher.look()
+        watcher.look()
+        watcher.pool.shutdown(wait=True)
+    assert [(c["code"], c["count"]) for c in store.cases()] == [("unhealthy", 1)]
+
+
+def test_same_death_again_during_a_gap_is_found(settings, store):
+    details = info()
+    fake = FakeDocker(details, others=[listing("exited", "Exited (1) 5 minutes ago")])
+    watcher = Watcher(settings, store)
+    watcher.client = fake
+    details["State"]["FinishedAt"] = stamp(-100)
+    watcher.look()
+    details["State"]["FinishedAt"] = stamp(-20)
+    watcher._settled.clear()  # what a new event stream does
+    watcher.look()
+    watcher.look()
+    assert [c["count"] for c in store.cases()] == [2]
+
+
+def stamp(offset):
+    return datetime.fromtimestamp(time.time() + offset, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+def test_old_failed_starts_are_ignored_at_first_but_new_ones_are_not(settings, store):
+    details = info()
+    details["State"].update(Error="port is already allocated", FinishedAt=stamp(-9 * 86400))
+    watcher = Watcher(settings, store)
+    watcher.client = FakeDocker(details, others=[listing("exited", "Exited (128) 9 days ago")])
+    watcher.look()
+    assert store.cases() == []
+    details["State"]["Error"] = "exec format error"  # someone tried to start it again
+    watcher._settled.clear()
+    watcher.look()
+    assert store.cases()[0]["code"] == "wrong-architecture" and time.time() - store.cases()[0]["first_at"] < 5
+
+
+def test_cases_of_removed_containers_close_after_a_day(settings, store):
+    file_case(store, at=time.time() - 90000)
+    file_case(store, identity="other", at=time.time() - 3600)
+    watcher = Watcher(settings, store)
+    watcher.client = FakeDocker({})
+    watcher.look()
+    assert {c["identity"]: c["status"] for c in store.cases()} == {"shop/api/1": "closed", "other": "open"}
+
+
+def test_who_is_who():
+    compose = {"com.docker.compose.project": "shop", "com.docker.compose.service": "api"}
+    assert identity_of(compose, "shop-api-1")[0] == "shop/api/1"
+    assert identity_of({**compose, "com.docker.compose.oneoff": "True"}, "shop-api-run-1a")[0] == "shop-api-run-1a"
+    assert identity_of({"com.docker.swarm.task.name": "shop_api.2.x8f"}, "shop_api.2.x8f")[1] == "shop_api.2"

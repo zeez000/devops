@@ -94,3 +94,14 @@ def test_rotation_keeps_history_readable_and_archives_bounded(tmp_path):
         append_jsonl(path, {"n": n}, max_mb=0)
     assert [r["n"] for r in read_jsonl(path, 2)] == [10, 11]
     assert len(list((tmp_path / "archive").iterdir())) == 5
+
+
+def test_full_disk_still_alerts_and_keeps_running(monkeypatch):
+    def full(*_args, **_kwargs):
+        raise OSError(28, "No space left on device")
+    sent = []
+    monkeypatch.setattr(agent, "append_jsonl", full)
+    monkeypatch.setattr(agent, "capture", full)
+    monkeypatch.setattr(agent, "send", lambda url, incident: sent.append(incident["type"]))
+    agent.IncidentWriter().write("HIGH_DISK", "critical", "x", forensic=True)
+    assert sent == ["HIGH_DISK"]

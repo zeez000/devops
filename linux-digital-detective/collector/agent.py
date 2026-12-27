@@ -38,6 +38,14 @@ def service_active(name: str) -> bool:
     return result.returncode == 0
 
 
+def save(path: Path, payload: dict, max_mb: int) -> None:
+    """A full or read-only disk must not stop the monitoring."""
+    try:
+        append_jsonl(path, payload, max_mb)
+    except OSError as exc:
+        print(f"[agent] could not write {path.name}: {exc}")
+
+
 def next_high_state(was_high: bool, value: float, threshold: float) -> bool:
     if was_high:
         return value >= threshold - settings.recovery_margin
@@ -85,18 +93,23 @@ class IncidentWriter:
         if metadata:
             payload.update(metadata)
 
+        # Tell someone first: on a full disk, everything after this line can fail.
+        print(f"[INCIDENT] {kind}: {message}")
+        send(settings.alert_webhook, dict(payload))
+
         last = self._last_forensic_at.get(kind)
         if forensic and (
             last is None
             or time.monotonic() - last >= settings.forensic_cooldown_seconds
         ):
-            path = capture(kind, payload, settings.monitored_service, settings.forensic_max_files)
-            payload["forensic_file"] = str(path.relative_to(ROOT))
-            self._last_forensic_at[kind] = time.monotonic()
+            try:
+                path = capture(kind, payload, settings.monitored_service, settings.forensic_max_files)
+                payload["forensic_file"] = str(path.relative_to(ROOT))
+                self._last_forensic_at[kind] = time.monotonic()
+            except OSError as exc:
+                print(f"[agent] could not save evidence: {exc}")
 
-        append_jsonl(INCIDENTS_FILE, payload, settings.incidents_max_mb)
-        print(f"[INCIDENT] {kind}: {message}")
-        send(settings.alert_webhook, payload)
+        save(INCIDENTS_FILE, payload, settings.incidents_max_mb)
         return payload
 
 
@@ -156,7 +169,7 @@ def main() -> None:
             "monitored_port": settings.monitored_port,
             "port_listening": port_up,
         }
-        append_jsonl(METRICS_FILE, metrics, settings.metrics_max_mb)
+        save(METRICS_FILE, metrics, settings.metrics_max_mb)
 
         print(
             f"[metrics] CPU={cpu:.1f}% MEM={memory:.1f}% DISK={disk:.1f}% "

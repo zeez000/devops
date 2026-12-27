@@ -63,7 +63,7 @@ LOG_CLUES = [
      ["Compare the user name and password with the ones the other service was created with.",
       "Databases keep their first password in their volume. Changing the variable later does not change it."]),
     ("missing-setting", "A required setting is missing",
-     r"((?:missing|required|must (?:be )?set|not set|undefined).{0,40}(?:env|environment|variable|config)|(?:env|environment) ?(?:variable)?.{0,60}(?:missing|required|not set|must be set|not defined|is not specified)|KeyError: '[A-Z][A-Z0-9_]+')",
+     r"((?:missing|required|must (?:be )?set|not set|undefined).{0,40}(?:env|environment|variable|config)|(?:env|environment) ?(?:variable)?.{0,60}(?:missing|required|not set|must be set|not defined|is not specified)|KeyError: '[A-Z][A-Z0-9_]+'|password (?:option )?is not specified|you (?:must|need to) specify)",
      ["Add the missing variable to `environment:` or your `.env` file, then recreate the container."]),
     ("missing-module", "A code dependency is missing from the image",
      r"(?:ModuleNotFoundError: No module named|Cannot find module|ImportError:.*No module named|cannot load such file --|ClassNotFoundException:)\s*['\"]?([\w@./-]+)",
@@ -87,7 +87,7 @@ LOG_CLUES = [
      ["Check the path, and that the file is copied into the image or mounted.",
       "On Windows, a script saved with CRLF line endings also gives this error."]),
     ("bad-config", "Its configuration has a mistake",
-     r"syntax error|SyntaxError|YAMLException|yaml\.scanner|invalid config|configuration (?:file )?.*(?:invalid|test failed)|\[emerg\]",
+     r"syntax error|SyntaxError|YAMLException|yaml\.scanner|invalid config|config file error|configuration (?:file )?.*(?:invalid|test failed)|\[emerg\]",
      ["Fix the line named in the log, then start the container again."]),
 ]
 LOG_CLUES = [(c, t, re.compile(p, re.I), f) for c, t, p, f in LOG_CLUES]
@@ -108,6 +108,22 @@ def find_clue(logs: list[str]):
                 found = (match.group(1) or "") if pattern.groups else ""
                 return code, title, line, found, fix
     return None
+
+
+FINAL_ERROR = re.compile(r"^(?:[\w.]+(?:Error|Exception)\b.*|(?:fatal|panic)\b.*)", re.I)
+
+
+def overtaken(logs: list[str], line: str) -> bool:
+    """True when a separate error came well after the known message.
+
+    An app may warn "connection refused" for an hour and then die of something else.
+    Errors caused by each other are printed together, or say so.
+    """
+    recent = [entry for entry in logs[-60:] if entry.strip()]
+    after = recent[len(recent) - recent[::-1].index(line):] if line in recent else []
+    if any("above exception" in entry or "Caused by" in entry for entry in after):
+        return False
+    return any(FINAL_ERROR.search(entry.strip()) for entry in after[10:])
 
 
 def last_error_line(logs: list[str]) -> str:
@@ -186,6 +202,12 @@ def explain(facts: Facts) -> Verdict | None:
         return None
 
     clue = find_clue(facts.logs)
+    if clue and code != 137 and code != 139 and overtaken(facts.logs, clue[2]):
+        final = last_error_line(facts.logs)
+        return Verdict("app-error", "The app stopped with an error", "high", UNSURE,
+                       [f"It exited with code {code}.", f"The last error in its log: {shorten(final)}",
+                        f"Earlier it also said: {shorten(clue[2])}"],
+                       ["Start with the last error. The earlier message may be unrelated."])
     if clue and code != 137:
         key, title, line, found, fix = clue
         because = [f"It exited with code {code}.", f"Near the end of its log: {shorten(line)}"]
@@ -199,12 +221,14 @@ def explain(facts: Facts) -> Verdict | None:
                     confidence = CERTAIN
         return Verdict(key, title, "high", confidence, because, fix)
 
+    if code == 137 and not facts.signals_known:
+        return Verdict("killed-unseen", "It was killed while Docker Detective was not watching", "low", UNSURE,
+                       ["It was killed with SIGKILL (exit code 137), and Docker did not report an out-of-memory kill.",
+                        "This is normal after `docker kill`, a slow `docker stop`, or a restart of the machine."],
+                       ["If nobody stopped it, look in the machine's own log from that time."])
     if code == 137:
         because = ["It was killed with SIGKILL (exit code 137), and Docker did not report an out-of-memory kill."]
-        if facts.signals_known:
-            because.append("The kill was not sent through Docker.")
-        else:
-            because.append("Docker Detective was not watching at the time, so it may have been `docker kill`.")
+        because.append("The kill was not sent through Docker.")
         return Verdict("killed-outside", "Something outside Docker killed it", "high", UNSURE, because,
                        ["On Linux, run `sudo dmesg | grep -i -E 'killed process|oom'` to see if the machine ran out of memory.",
                         "Check for a person or script that kills processes directly."])
@@ -261,7 +285,8 @@ def explain_child_oom(limit: int) -> Verdict:
 SECRETS = [
     (re.compile(r"(\b[a-z][a-z0-9+.-]*://[^\s:/@]*:)[^\s@/]+(@)", re.I), r"\1***\2"),
     (re.compile(r"(\b(?:bearer|authorization:\s*basic)\s+)[a-z0-9._~+/=-]{8,}", re.I), r"\1***"),
-    (re.compile(r"((?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key)[\"']?\s*[=:]\s*[\"']?)[^\s\"',;&]+", re.I), r"\1***"),
+    (re.compile(r"((?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key)[\"']?\s*[=:]\s*)(?:\"[^\"]*\"|'[^']*'|[^\s\"',;&]+)", re.I), r"\1***"),
+    (re.compile(r"\beyJ[\w-]{8,}\.[\w-]{8,}\.[\w-]*"), "***"),
     (re.compile(r"\b(?:AKIA[0-9A-Z]{16}|gh[pousr]_[A-Za-z0-9]{20,}|xox[abpr]-[\w-]{10,}|sk-[\w-]{20,})\b"), "***"),
 ]
 

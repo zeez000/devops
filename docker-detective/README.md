@@ -58,7 +58,7 @@ under a minute. Clean up with `docker compose -f demo/docker-compose.yml down`.
 | Unhealthy | Failing health check, with what the check said |
 
 Containers you stop yourself do not open a case. A case is marked recovered once its container has
-stayed up for a minute.
+stayed up for a minute, and closed when its container has been gone for a day.
 
 ## Alerts
 
@@ -95,6 +95,7 @@ the phone's browser to install it. Do not publish the port directly: the passwor
 python -m venv .venv && . .venv/bin/activate
 pip install -r requirements-dev.txt
 python -m pytest
+DD_PASSWORD=... python tests/real_check.py   # breaks real containers, needs the app running
 uvicorn --factory detective.app:create_app --port 8090 --reload
 ```
 

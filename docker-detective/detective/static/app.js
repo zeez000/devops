@@ -17,7 +17,10 @@ function ago(t) {
 // Replace a part of the page only when it changed, so scrolling and selection survive.
 function put(id, html) {
   if (shown[id] === html) return false;
-  shown[id] = html; $(id).innerHTML = html; return true;
+  const focused = $(id).contains(document.activeElement) && document.activeElement.dataset.case;
+  shown[id] = html; $(id).innerHTML = html;
+  if (focused) $(id).querySelector(`[data-case="${focused}"]`)?.focus({preventScroll: true});
+  return true;
 }
 async function api(path, options) {
   const r = await fetch('/api/' + path, options);

@@ -19,6 +19,7 @@ def code(**facts):
     (dict(exit_code=137, oom=True, signals=[15]), "out-of-memory"),
     (dict(exit_code=137, signals=[15, 9]), "ignored-stop"),
     (dict(exit_code=137), "killed-outside"),
+    (dict(exit_code=137, signals_known=False), "killed-unseen"),
     (dict(exit_code=139), "segfault"),
     (dict(exit_code=134), "aborted"),
     (dict(exit_code=127, logs=["./run.sh: line 3: jq: not found"]), "command-not-found"),
@@ -37,7 +38,7 @@ def test_exit(facts, expected):
     ("exec /entrypoint.sh: exec format error", "wrong-architecture"),
     ('FATAL:  password authentication failed for user "app"', "login-refused"),
     ("KeyError: 'DATABASE_URL'", "missing-setting"),
-    ("Error: Database is uninitialized and superuser password is not specified", "app-error"),
+    ("Error: Database is uninitialized and superuser password is not specified", "missing-setting"),
     ("ModuleNotFoundError: No module named 'flask'", "missing-module"),
     ("Error: Cannot find module 'express'", "missing-module"),
     ("Error: getaddrinfo ENOTFOUND db", "cannot-find-host"),
@@ -92,9 +93,25 @@ def test_health():
     ("postgres://app:hunter2@db:5432/x", "hunter2", "@db:5432/x"),
     ("DB_PASSWORD=hunter2 ok", "hunter2", "ok"),
     ('{"api_key": "abc123", "n": 1}', "abc123", '"n": 1'),
+    ('password: "two words" end', "words", "end"),
+    ("jwt eyJhbGciOiJIUzI1.eyJzdWIiOiIxMjM0.abc_-9 ok", "eyJ", "ok"),
     ("Authorization: Bearer abcdef123456", "abcdef123456", "Authorization"),
     ("--token=abc run", "abc", "run"),
 ])
 def test_secrets_are_masked(text, gone, kept):
     out = hide_secrets(text)
     assert gone not in out and kept in out
+
+
+def test_an_old_warning_does_not_hide_the_final_error():
+    noise = [f"handled request {n}" for n in range(15)]
+    logs = ["cache: connection refused, retrying", *noise, "Traceback (most recent call last):", "ValueError: bad price"]
+    verdict = explain(Facts("a", exit_code=1, logs=logs))
+    assert verdict.code == "app-error" and "bad price" in verdict.because[1] and "refused" in verdict.because[2]
+
+
+def test_an_error_caused_by_the_known_one_still_counts():
+    logs = ["ConnectionRefusedError: [Errno 111] Connection refused",
+            "During handling of the above exception, another exception occurred:",
+            *["  File x"] * 20, "app.StartupError: giving up"]
+    assert explain(Facts("a", exit_code=1, logs=logs)).code == "cannot-connect"

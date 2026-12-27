@@ -23,3 +23,13 @@ jobs:
       - run: pip install -r requirements.txt
       - run: python -m py_compile config.py storage.py alerts.py collector/agent.py collector/forensic_capture.py api/app.py
       - run: PYTHONPATH=. pytest -q
+
+  service:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Use a folder with a space in its name
+        run: mkdir "$HOME/my projects" && cp -r linux-digital-detective "$HOME/my projects/"
+      - run: bash "$HOME/my projects/linux-digital-detective/tests/service_check.sh"
+      - if: failure()
+        run: journalctl -u linux-digital-detective-agent -u linux-digital-detective-api --no-pager | tail -60
