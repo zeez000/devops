@@ -1,6 +1,7 @@
 import json
 import socket
 import subprocess
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -25,11 +26,25 @@ def _run(command: list[str], timeout: int = 5) -> dict:
 
 
 def top_processes(limit: int = 15) -> list[dict]:
-    rows = []
-    for proc in psutil.process_iter(["pid", "name", "username", "cpu_percent", "memory_percent"]):
+    # psutil reports 0% the first time it sees a process. Take one reading, wait,
+    # then take the real one, otherwise the busiest process is not identified.
+    procs = list(psutil.process_iter(["pid", "name", "username"]))
+    for proc in procs:
         try:
-            rows.append(proc.info)
-        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            proc.cpu_percent(None)
+        except psutil.Error:
+            continue
+    time.sleep(0.5)
+
+    rows = []
+    for proc in procs:
+        try:
+            rows.append({
+                **proc.info,
+                "cpu_percent": proc.cpu_percent(None),
+                "memory_percent": round(proc.memory_percent(), 2),
+            })
+        except psutil.Error:
             continue
     rows.sort(
         key=lambda p: ((p.get("cpu_percent") or 0), (p.get("memory_percent") or 0)),

@@ -1,0 +1,47 @@
+name: docker-detective
+
+services:
+  detective:
+    build: .
+    restart: unless-stopped
+    depends_on: [docker-proxy]
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      DOCKER_HOST: tcp://docker-proxy:2375
+    ports:
+      # Only this computer can open it. See "Use it from your phone" in the README.
+      - "127.0.0.1:${DD_PORT:-8090}:8090"
+    volumes:
+      - data:/data
+    networks: [web, docker-api]
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 256m
+
+  # The Docker socket gives full control of the machine, so Docker Detective never
+  # touches it. This proxy only lets it read containers and events.
+  docker-proxy:
+    image: tecnativa/docker-socket-proxy:latest
+    restart: unless-stopped
+    environment:
+      CONTAINERS: 1
+      EVENTS: 1
+      VERSION: 1
+      PING: 1
+      POST: 0
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    networks: [docker-api]
+    mem_limit: 64m
+
+networks:
+  web:
+  docker-api:
+    internal: true
+
+volumes:
+  data:

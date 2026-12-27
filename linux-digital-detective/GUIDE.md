@@ -77,7 +77,13 @@ The detector is stateful. It emits a HIGH/DOWN event once, then a RECOVERED even
 
 ## 5. Configuration
 
-Environment variables:
+Copy the example file, edit it, then restart the agent and API:
+
+```bash
+cp .env.example .env
+```
+
+Variables set in the shell override the file. Available settings:
 
 ```text
 LDD_CPU_THRESHOLD
@@ -90,6 +96,9 @@ LDD_FORENSIC_COOLDOWN_SECONDS
 LDD_FORENSIC_MAX_FILES
 LDD_MONITORED_SERVICE
 LDD_MONITORED_PORT
+LDD_RECOVERY_MARGIN
+LDD_ALERT_WEBHOOK      Discord, Slack, ntfy or your own URL
+LDD_PASSWORD           when set, the dashboard and API ask for it
 ```
 
 Example:
@@ -103,7 +112,7 @@ make agent
 
 ## 6. Data safety
 
-Metrics and incidents rotate automatically when their configured size limit is reached. Archived JSONL files go into `data/archive/`.
+Metrics and incidents rotate automatically when their configured size limit is reached. The five newest archives of each are kept in `data/archive/`.
 
 Forensic snapshots are capped by `LDD_FORENSIC_MAX_FILES` so they cannot grow forever.
 
@@ -174,13 +183,15 @@ systemctl status linux-digital-detective-api
 journalctl -u linux-digital-detective-agent -f
 ```
 
-The API binds to `127.0.0.1:8000` by default.
+The API binds to `127.0.0.1:8000` by default. Set `LDD_PASSWORD` and put it behind HTTPS before exposing it to a network.
+
+If the agent stops, the status becomes `stale` and `ldd_agent_up` becomes 0.
 
 ## 11. Developer checks
 
 ```bash
 make test
-python -m py_compile config.py storage.py collector/agent.py collector/forensic_capture.py api/app.py
+python -m py_compile config.py storage.py alerts.py collector/agent.py collector/forensic_capture.py api/app.py
 ```
 
 A GitHub Actions workflow runs syntax checks and tests automatically when the project changes.
@@ -217,4 +228,4 @@ verify recovery
 
 ## 14. Remaining expansion ideas
 
-The current version is usable as a local Linux observability lab. Good next-stage additions would be SQLite/PostgreSQL storage, Grafana/Prometheus integration, alert delivery, OpenTelemetry, multi-host agents, and a richer incident correlation engine.
+The current version is usable as a local Linux observability lab. Good next-stage additions would be SQLite/PostgreSQL storage, Grafana/Prometheus integration, OpenTelemetry, multi-host agents, and a richer incident correlation engine.

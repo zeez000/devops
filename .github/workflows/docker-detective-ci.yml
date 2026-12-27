@@ -1,0 +1,38 @@
+name: Docker Detective CI
+
+on:
+  push:
+    paths: ['docker-detective/**', '.github/workflows/docker-detective-ci.yml']
+  pull_request:
+    paths: ['docker-detective/**']
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: docker-detective
+    env:
+      DD_PASSWORD: only-for-this-test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install -r requirements-dev.txt
+      - run: python -m pytest -q
+      - name: Start it and wait until it sees Docker
+        run: |
+          echo "DD_PASSWORD=$DD_PASSWORD" > .env
+          docker compose up -d --build
+          timeout 60 sh -c 'until curl -fs http://localhost:8090/healthz; do sleep 2; done'
+      - name: Pull the images it will break
+        run: |
+          for image in postgres:17-alpine mysql:8.4 nginx:alpine redis:alpine node:22-alpine; do docker pull -q "$image"; done
+      - name: Break real containers and check every verdict
+        run: python tests/real_check.py
+      - if: failure()
+        run: docker compose logs

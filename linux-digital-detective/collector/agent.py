@@ -13,6 +13,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from config import settings
+from alerts import send
 from storage import append_jsonl
 from collector.forensic_capture import capture
 
@@ -26,11 +27,29 @@ def now_iso() -> str:
 
 
 def service_active(name: str) -> bool:
-    result = subprocess.run(
-        ["systemctl", "is-active", "--quiet", name],
-        capture_output=True,
-    )
+    try:
+        result = subprocess.run(
+            ["systemctl", "is-active", "--quiet", name],
+            capture_output=True,
+            timeout=5,
+        )
+    except (FileNotFoundError, subprocess.TimeoutExpired):
+        return False
     return result.returncode == 0
+
+
+def save(path: Path, payload: dict, max_mb: int) -> None:
+    """A full or read-only disk must not stop the monitoring."""
+    try:
+        append_jsonl(path, payload, max_mb)
+    except OSError as exc:
+        print(f"[agent] could not write {path.name}: {exc}")
+
+
+def next_high_state(was_high: bool, value: float, threshold: float) -> bool:
+    if was_high:
+        return value >= threshold - settings.recovery_margin
+    return value >= threshold
 
 
 def port_listening(port: int) -> bool:
@@ -45,7 +64,9 @@ def port_listening(port: int) -> bool:
 
 class IncidentWriter:
     def __init__(self) -> None:
-        self._last_forensic_at = 0.0
+        # One timer per incident type, so a port failure is still
+        # documented when it follows a service failure.
+        self._last_forensic_at: dict[str, float] = {}
 
     def write(
         self,
@@ -72,17 +93,23 @@ class IncidentWriter:
         if metadata:
             payload.update(metadata)
 
-        if (
-            forensic
-            and time.monotonic() - self._last_forensic_at
-            >= settings.forensic_cooldown_seconds
-        ):
-            path = capture(kind, payload, settings.monitored_service, settings.forensic_max_files)
-            payload["forensic_file"] = str(path.relative_to(ROOT))
-            self._last_forensic_at = time.monotonic()
-
-        append_jsonl(INCIDENTS_FILE, payload, settings.incidents_max_mb)
+        # Tell someone first: on a full disk, everything after this line can fail.
         print(f"[INCIDENT] {kind}: {message}")
+        send(settings.alert_webhook, dict(payload))
+
+        last = self._last_forensic_at.get(kind)
+        if forensic and (
+            last is None
+            or time.monotonic() - last >= settings.forensic_cooldown_seconds
+        ):
+            try:
+                path = capture(kind, payload, settings.monitored_service, settings.forensic_max_files)
+                payload["forensic_file"] = str(path.relative_to(ROOT))
+                self._last_forensic_at[kind] = time.monotonic()
+            except OSError as exc:
+                print(f"[agent] could not save evidence: {exc}")
+
+        save(INCIDENTS_FILE, payload, settings.incidents_max_mb)
         return payload
 
 
@@ -142,7 +169,7 @@ def main() -> None:
             "monitored_port": settings.monitored_port,
             "port_listening": port_up,
         }
-        append_jsonl(METRICS_FILE, metrics, settings.metrics_max_mb)
+        save(METRICS_FILE, metrics, settings.metrics_max_mb)
 
         print(
             f"[metrics] CPU={cpu:.1f}% MEM={memory:.1f}% DISK={disk:.1f}% "
@@ -150,7 +177,8 @@ def main() -> None:
             f"port{settings.monitored_port}={port_up}"
         )
 
-        if cpu >= settings.cpu_threshold and not states["cpu_high"]:
+        cpu_high = next_high_state(states["cpu_high"], cpu, settings.cpu_threshold)
+        if cpu_high and not states["cpu_high"]:
             writer.write(
                 "HIGH_CPU",
                 "warning",
@@ -160,7 +188,7 @@ def main() -> None:
                 forensic=True,
             )
             states["cpu_high"] = True
-        elif cpu < settings.cpu_threshold and states["cpu_high"]:
+        elif not cpu_high and states["cpu_high"]:
             writer.write(
                 "CPU_RECOVERED",
                 "info",
@@ -169,7 +197,8 @@ def main() -> None:
             )
             states["cpu_high"] = False
 
-        if memory >= settings.memory_threshold and not states["memory_high"]:
+        memory_high = next_high_state(states["memory_high"], memory, settings.memory_threshold)
+        if memory_high and not states["memory_high"]:
             writer.write(
                 "HIGH_MEMORY",
                 "warning",
@@ -179,7 +208,7 @@ def main() -> None:
                 forensic=True,
             )
             states["memory_high"] = True
-        elif memory < settings.memory_threshold and states["memory_high"]:
+        elif not memory_high and states["memory_high"]:
             writer.write(
                 "MEMORY_RECOVERED",
                 "info",
@@ -188,7 +217,8 @@ def main() -> None:
             )
             states["memory_high"] = False
 
-        if disk >= settings.disk_threshold and not states["disk_high"]:
+        disk_high = next_high_state(states["disk_high"], disk, settings.disk_threshold)
+        if disk_high and not states["disk_high"]:
             writer.write(
                 "HIGH_DISK",
                 "critical",
@@ -198,7 +228,7 @@ def main() -> None:
                 forensic=True,
             )
             states["disk_high"] = True
-        elif disk < settings.disk_threshold and states["disk_high"]:
+        elif not disk_high and states["disk_high"]:
             writer.write(
                 "DISK_RECOVERED",
                 "info",

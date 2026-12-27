@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Docker Detective</title>
+<meta name="theme-color" content="#12344d">
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="icon" href="/icon-192.png">
+<link rel="apple-touch-icon" href="/icon-192.png">
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<div id="login" hidden>
+  <form id="login-form">
+    <h1>Docker Detective</h1>
+    <p>Finds out why your containers stopped.</p>
+    <label for="password">Password</label>
+    <input id="password" type="password" autocomplete="current-password" required>
+    <button class="main">Sign in</button>
+    <p id="login-error" role="alert"></p>
+    <p class="hint">No password set yet? It is printed in the log: <code>docker compose logs detective</code></p>
+  </form>
+</div>
+<div id="app" hidden>
+  <header>
+    <strong>Docker Detective</strong>
+    <nav aria-label="Views">
+      <button data-view="cases">Cases <span id="open-count"></span></button>
+      <button data-view="containers">Containers <span id="run-count"></span></button>
+    </nav>
+    <button id="logout">Sign out</button>
+  </header>
+  <p id="banner" role="status" hidden></p>
+  <main id="cases">
+    <section id="list" aria-label="Cases"></section>
+    <article id="detail" aria-live="off"></article>
+  </main>
+  <main id="containers" hidden></main>
+</div>
+<script src="/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,97 @@
+@font-face{font-family:Barlow;font-weight:400;src:url(fonts/barlow-latin-400-normal.woff2);font-display:swap}
+@font-face{font-family:Barlow;font-weight:500;src:url(fonts/barlow-latin-500-normal.woff2);font-display:swap}
+@font-face{font-family:Barlow;font-weight:600;src:url(fonts/barlow-latin-600-normal.woff2);font-display:swap}
+@font-face{font-family:Stencil;font-weight:600;src:url(fonts/barlow-semi-condensed-latin-600-normal.woff2);font-display:swap}
+@font-face{font-family:Stencil;font-weight:700;src:url(fonts/barlow-semi-condensed-latin-700-normal.woff2);font-display:swap}
+
+:root{
+  color-scheme:light dark;
+  --hull:#12344d; --deck:#e9eef1; --sheet:#fff; --ink:#152530; --soft:#53656f; --line:#c9d4da;
+  --link:#1b5f8c; --red:#b3261e; --ochre:#8a5a00; --sea:#1b6b50; --steel:#546872; --pick:#d8e4eb;
+}
+@media (prefers-color-scheme:dark){:root{
+  --hull:#0d2536; --deck:#14212a; --sheet:#1c2c37; --ink:#e6edf0; --soft:#a3b4bd; --line:#344955;
+  --link:#86c1e6; --red:#c23b33; --ochre:#9a6a10; --sea:#237a5d; --steel:#4c606b; --pick:#29404f;
+}}
+*{box-sizing:border-box}
+[hidden]{display:none!important}
+body{margin:0;background:var(--deck);color:var(--ink);font:400 16px/1.5 Barlow,system-ui,sans-serif}
+h1,h2,h3{font-family:Stencil,Barlow,sans-serif;line-height:1.15;margin:0;text-wrap:balance}
+button,input{font:inherit;color:inherit}
+button{cursor:pointer;background:none;border:1px solid var(--line);border-radius:3px;padding:.45rem .9rem;min-height:2.5rem}
+button.main{background:var(--hull);border-color:var(--hull);color:#fff;font-weight:600}
+@media (prefers-color-scheme:dark){button.main{background:#2a6d9a;border-color:#2a6d9a}}
+:focus-visible{outline:3px solid #e0a100;outline-offset:2px}
+code{font:.88em/1.5 ui-monospace,Consolas,Menlo,monospace;background:var(--deck);padding:.1em .3em;border-radius:2px;overflow-wrap:anywhere}
+
+header{display:flex;align-items:center;gap:1.5rem;padding:.6rem max(1.25rem,env(safe-area-inset-left));background:var(--hull);color:#fff}
+header strong{font:700 1.3rem/1 Stencil,sans-serif}
+header nav{display:flex;gap:.25rem;margin-right:auto}
+header button{border-color:transparent}
+header button[aria-current=true]{background:#ffffff24}
+header button span{font-variant-numeric:tabular-nums;font-weight:600;margin-left:.2rem}
+#banner{margin:0;padding:.6rem 1.25rem;background:var(--red);color:#fff;font-weight:500}
+
+#cases{display:grid;grid-template-columns:minmax(17rem,22rem) minmax(0,1fr);height:calc(100dvh - 3.75rem)}
+#list{overflow:auto;border-right:1px solid var(--line);padding-bottom:2rem}
+#list h2{font-size:1.05rem;padding:1.1rem 1.25rem .4rem;color:var(--soft)}
+.entry{display:block;width:100%;text-align:left;border:0;border-left:6px solid var(--mark);border-radius:0;padding:.65rem 1rem .7rem .9rem;margin-bottom:1px;background:var(--sheet)}
+.entry[aria-current=true]{background:var(--pick)}
+.entry b{font:700 1.15rem/1.2 Stencil,sans-serif;display:flex;justify-content:space-between;gap:.75rem;overflow-wrap:anywhere}
+.entry time{font:400 .85rem/1.5 Barlow,sans-serif;color:var(--soft);white-space:nowrap}
+.entry span{display:block;line-height:1.35}
+.entry code{background:none;padding:0}
+.entry .times{color:var(--soft);font-size:.9rem}
+.critical,.high{--mark:var(--red)} .low{--mark:var(--ochre)} .recovered{--mark:var(--sea)} .closed{--mark:var(--steel)}
+
+#detail{overflow:auto;padding-bottom:3rem}
+/* The side of a shipping container. */
+.panel{padding:2rem 2.25rem 1.7rem;color:#fff;background-color:var(--mark);
+  background-image:repeating-linear-gradient(90deg,#0000 0 14px,#0003 14px 17px,#0001 17px 31px,#fff2 31px 34px)}
+.panel h1{font-size:clamp(2.2rem,5vw,3.6rem);font-weight:700;overflow-wrap:anywhere}
+.panel p{margin:.35rem 0 0;font-weight:500;overflow-wrap:anywhere}
+.panel h1,.panel p{text-shadow:0 1px 2px #0006}
+.body{padding:1.6rem 2.25rem;max-width:58rem}
+.body>h2{font-size:1.8rem}
+.body h3{font-size:1.2rem;margin:1.8rem 0 .4rem}
+.body ul,.body ol{margin:0;padding-left:1.25rem;max-width:44rem} .body li{margin:.3rem 0;overflow-wrap:anywhere}
+.sure{color:var(--soft);margin:.35rem 0 0}
+.notice{background:var(--sheet);border-left:6px solid var(--ochre);padding:.7rem 1rem;margin:1.2rem 0 0}
+.actions{display:flex;flex-wrap:wrap;gap:.6rem;margin-top:1.4rem;align-items:center}
+.back{display:none}
+a{color:var(--link)}
+
+figure{margin:0;background:var(--sheet);padding:.8rem 1rem .5rem;position:relative}
+figure svg{display:block;width:100%;height:11rem;overflow:visible}
+figure text{fill:var(--soft);font:13px Barlow,sans-serif}
+figcaption{color:var(--soft);font-size:.92rem;min-height:1.5em;font-variant-numeric:tabular-nums}
+.log{background:#0e1c26;color:#d9e5eb;margin:0;padding:.9rem 0;max-height:26rem;overflow:auto;font:13px/1.55 ui-monospace,Consolas,Menlo,monospace}
+.log div{padding:0 1rem;white-space:pre-wrap;overflow-wrap:anywhere}
+.log i{font-style:normal;color:#8ba2af;margin-right:.9em;user-select:none}
+.log .hit{background:#6d211c}
+.empty{padding:3rem 2.25rem;max-width:38rem} .empty h2{font-size:1.8rem;margin-bottom:.4rem}
+#list .none{padding:0 1.25rem;color:var(--soft)}
+
+#containers{padding:1.25rem;overflow-x:auto}
+table{border-collapse:collapse;width:100%;max-width:72rem;background:var(--sheet)}
+th,td{text-align:left;padding:.6rem .9rem;border-bottom:1px solid var(--line);vertical-align:top}
+th{font-weight:600;color:var(--soft)} td.n,th.n{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
+td b{font:600 1.1rem/1.3 Stencil,sans-serif;display:block} td small{display:block;color:var(--soft);font-size:.88rem;overflow-wrap:anywhere}
+.bad{color:var(--red);font-weight:600} @media (prefers-color-scheme:dark){.bad{color:#ff9d95}}
+
+#login{min-height:100dvh;display:grid;place-items:center;padding:1.5rem;background:var(--hull) repeating-linear-gradient(90deg,#0000 0 20px,#0003 20px 24px,#0001 24px 44px,#ffffff12 44px 48px)}
+#login-form{background:var(--sheet);padding:2rem;width:100%;max-width:25rem;display:grid;gap:.55rem}
+#login-form h1{font-size:2.3rem} #login-form p{margin:0 0 .6rem;color:var(--soft)}
+#login-form input{background:var(--deck);border:1px solid var(--line);border-radius:3px;padding:.6rem;font-size:1rem;margin-bottom:.4rem}
+#login-form label{font-weight:600} #login-error:empty{display:none} #login-form #login-error{color:var(--red);font-weight:600;margin:.3rem 0 0}
+@media (prefers-color-scheme:dark){#login-form #login-error{color:#ff9d95}}
+#login-form .hint{font-size:.92rem;margin:.6rem 0 0}
+
+@media (max-width:760px){
+  header{flex-wrap:wrap;gap:.3rem .75rem;padding:.6rem .9rem} header strong{flex:1}
+  header nav{order:3;width:100%} header nav button{flex:1}
+  #cases{display:block;height:auto} #list,#detail{overflow:visible;border:0}
+  #cases.reading #list,#cases:not(.reading) #detail{display:none}
+  .back{display:inline-block} .panel{padding:1.4rem 1.1rem 1.2rem} .body{padding:1.2rem 1.1rem}
+  th.wide,td.wide{display:none} #containers{padding:0} th,td{padding:.6rem .7rem}
+}

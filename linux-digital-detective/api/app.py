@@ -1,9 +1,13 @@
+import base64
+import binascii
 import json
+import secrets
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 
-from fastapi import FastAPI, HTTPException, Query
-from fastapi.responses import FileResponse, PlainTextResponse, RedirectResponse
+from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi.responses import FileResponse, PlainTextResponse, RedirectResponse, Response
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -18,7 +22,38 @@ INCIDENTS_FILE = DATA_DIR / "incidents.jsonl"
 FORENSICS_DIR = DATA_DIR / "forensics"
 DASHBOARD = ROOT / "dashboard" / "index.html"
 
-app = FastAPI(title="Linux Digital Detective API", version="2.0.0")
+app = FastAPI(title="Linux Digital Detective API", version="2.1.0")
+
+
+def password_ok(header: str) -> bool:
+    try:
+        scheme, encoded = header.split(" ", 1)
+        given = base64.b64decode(encoded).split(b":", 1)[1]
+    except (ValueError, IndexError, binascii.Error):
+        return False
+    return scheme.lower() == "basic" and secrets.compare_digest(
+        given, settings.password.encode()
+    )
+
+
+@app.middleware("http")
+async def require_password(request: Request, call_next):
+    """Active only when LDD_PASSWORD is set. Any user name is accepted."""
+    if settings.password and not password_ok(request.headers.get("authorization", "")):
+        return Response(status_code=401, headers={"WWW-Authenticate": "Basic"})
+    return await call_next(request)
+
+
+def reading_age(row: dict) -> float:
+    try:
+        taken = datetime.fromisoformat(row["timestamp"])
+        return (datetime.now(timezone.utc) - taken).total_seconds()
+    except (KeyError, TypeError, ValueError):
+        return float("inf")
+
+
+def is_stale(row: dict) -> bool:
+    return reading_age(row) > settings.stale_after_seconds
 
 
 @app.get("/", include_in_schema=False)
@@ -40,6 +75,12 @@ def status():
         return {"status": "waiting", "message": "No metrics yet. Start collector/agent.py."}
 
     latest = rows[-1]
+    if is_stale(latest):
+        return {
+            "status": "stale",
+            "message": "The agent has stopped reporting. The last reading is out of date.",
+            "latest": latest,
+        }
     unhealthy = (
         latest.get("cpu_percent", 0) >= settings.cpu_threshold
         or latest.get("memory_percent", 0) >= settings.memory_threshold
@@ -61,6 +102,7 @@ def summary():
         or x.get("type") in {"SERVICE_DOWN", "PORT_DOWN"}
     ]
     return {
+        "status": status()["status"],
         "latest": latest[-1] if latest else None,
         "incident_count": len(incidents),
         "forensic_count": (
@@ -115,14 +157,17 @@ def forensic_file(filename: str):
 def prometheus_metrics():
     rows = read_jsonl(METRICS_FILE, 1)
     if not rows:
-        return "# Linux Digital Detective: no metrics yet\n"
+        return "# TYPE ldd_agent_up gauge\nldd_agent_up 0\n"
 
     metric = rows[-1]
+    if is_stale(metric):  # never publish old readings as if they were current
+        return "# TYPE ldd_agent_up gauge\nldd_agent_up 0\n"
     values = {
+        "ldd_agent_up": 1,
         "ldd_cpu_percent": metric.get("cpu_percent", 0),
         "ldd_memory_percent": metric.get("memory_percent", 0),
         "ldd_disk_percent": metric.get("disk_percent", 0),
         "ldd_service_running": 1 if metric.get("service_running") else 0,
         "ldd_port_listening": 1 if metric.get("port_listening") else 0,
     }
-    return "\n".join(f"{key} {value}" for key, value in values.items()) + "\n"
+    return "\n".join(f"# TYPE {key} gauge\n{key} {value}" for key, value in values.items()) + "\n"
