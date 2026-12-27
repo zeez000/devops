@@ -19,6 +19,7 @@ class Facts:
     memory_limit: int = 0
     last_memory: int = 0
     log_lost: bool = False  # the container was removed before its log could be read
+    log_problem: str = ""  # why the log could not be read, if it could not
     signals_known: bool = True  # False when the death happened while we were not watching
     target_states: dict[str, str] = field(default_factory=dict)  # container name -> state
 
@@ -256,6 +257,11 @@ def explain(facts: Facts) -> Verdict | None:
         return Verdict("log-lost", "It stopped with an error, and its log was deleted with it", "high", UNSURE,
                        [f"It exited with code {code}.", "The container was removed before its log could be read."],
                        ["Run it without `--rm`, so the log is still there after it fails."])
+    if facts.log_problem:
+        return Verdict("log-unreadable", "It stopped with an error, and its log could not be read", "high", UNSURE,
+                       [f"It exited with code {code}.", facts.log_problem],
+                       ["Try `docker logs` yourself. Some logging drivers do not let Docker read logs back; "
+                        "`json-file` and `local` do."])
     return Verdict("silent-exit", "It stopped with an error and said nothing", "high", UNSURE,
                    [f"It exited with code {code} and wrote no log."],
                    ["Make the app log to standard output, not to a file inside the container.",

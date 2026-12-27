@@ -2,6 +2,7 @@ import json
 import time
 from datetime import datetime, timezone
 
+import docker
 import pytest
 import requests
 from fastapi.testclient import TestClient
@@ -278,8 +279,14 @@ def test_a_log_that_arrives_late_is_waited_for(settings, store, monkeypatch):
     details, now = info(), time.time()
     details["State"].update(StartedAt=stamp(-1), FinishedAt=stamp(0))
     fake = FakeDocker(details)
-    answers = [b"", b"", f"{stamp(0)} ModuleNotFoundError: No module named 'x'\n".encode()]
-    fake.logs = lambda cid, **_: answers.pop(0)
+    answers = [requests.ConnectionError(), b"", b"", f"{stamp(0)} ModuleNotFoundError: No module named 'x'\n".encode()]
+
+    def logs(cid, **_):
+        answer = answers.pop(0)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+    fake.logs = logs
     watcher = Watcher(settings, store, connect=lambda: fake)
     watcher.on_event({"Action": "die", "timeNano": int(now * 1e9),
                       "Actor": {"ID": "c" * 64, "Attributes": {"exitCode": "1", "name": "app"}}})
@@ -324,3 +331,17 @@ def test_every_death_in_a_fast_loop_is_counted(settings, store):
                           "Actor": {"ID": "c" * 64, "Attributes": {"exitCode": "1", "name": "app"}}})
     watcher.pool.shutdown(wait=True)
     assert sum(c["count"] for c in store.cases()) == 3
+
+
+def test_unreadable_log_is_not_called_silent(settings, store):
+    fake = FakeDocker(info())
+
+    def refuse(cid, **_):
+        raise docker.errors.APIError("x", explanation="configured logging driver does not support reading")
+    fake.logs = refuse
+    watcher = Watcher(settings, store, connect=lambda: fake)
+    watcher.on_event({"Action": "die", "timeNano": 100 * 10**9,
+                      "Actor": {"ID": "c" * 64, "Attributes": {"exitCode": "1", "name": "app"}}})
+    watcher.pool.shutdown(wait=True)
+    case = store.case(store.cases()[0]["id"])
+    assert case["code"] == "log-unreadable" and "does not support reading" in case["evidence"]["verdict"]["because"][1]

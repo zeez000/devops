@@ -24,11 +24,14 @@ from .store import Store
 
 HISTORY = 120          # memory readings kept per container
 REMOVED = "The container was removed"
+OFFLINE = "Docker was not answering when the log was needed."
 CATCH_UP = 24 * 3600   # how far back to look for deaths after starting
 LOOP_WINDOW, LOOP_DEATHS = 300, 3
 STOP_MEMORY = 600      # a stop request older than this does not explain a death
 LOG_RETRIES = (0.7, 2.0)  # Docker may announce a death before the log is fully written
 EVENT_TRIES = 5
+PATIENCE = 60           # how long an investigation waits for a lost Docker to come back
+SILENT = "The container wrote nothing to its log."
 GONE_AFTER = 24 * 3600 # close a case when its container has not existed for this long
 WANTED_EVENTS = ["start", "kill", "oom", "die", "destroy", "health_status"]
 STOP_SIGNALS = {"SIGHUP": 1, "SIGINT": 2, "SIGQUIT": 3, "SIGKILL": 9, "SIGTERM": 15}
@@ -84,6 +87,20 @@ def cpu_percent(now: dict, before: dict | None) -> float:
     return round(max(0.0, used / total * cores * 100), 1) if total > 0 else 0.0
 
 
+class Lanes:
+    """Threads that work side by side, but handle one container's deaths in order."""
+
+    def __init__(self, count: int) -> None:
+        self.lanes = [ThreadPoolExecutor(max_workers=1, thread_name_prefix=f"case-{n}") for n in range(count)]
+
+    def submit(self, cid: str, job, *args) -> None:
+        self.lanes[hash(cid) % len(self.lanes)].submit(job, *args)
+
+    def shutdown(self, wait: bool = True, cancel_futures: bool = False) -> None:
+        for lane in self.lanes:
+            lane.shutdown(wait=wait, cancel_futures=cancel_futures)
+
+
 class Watcher:
     def __init__(self, settings: Settings, store: Store, connect=None) -> None:
         self.settings, self.store = settings, store
@@ -102,7 +119,7 @@ class Watcher:
         self.oom_seen: dict[str, float] = {}
         self.containers: list[dict] = []
         self._settled: dict[str, tuple] = {}  # stopped containers already looked at
-        self.pool = ThreadPoolExecutor(max_workers=6, thread_name_prefix="detective")
+        self.pool = Lanes(6)
         self.samplers = ThreadPoolExecutor(max_workers=6, thread_name_prefix="sampler")
         self.events = None
         self.last_event = 0.0
@@ -253,7 +270,7 @@ class Watcher:
         began = max(began - 1 if 0 < began <= at else 0, self.ended.get(cid, 0))
         self.ended[cid] = at
         if self.store.claim_death(key, counted_as, at):
-            self.pool.submit(self._guard, self._investigate, cid, info, name, labels,
+            self.pool.submit(cid, self._guard, self._investigate, cid, info, name, labels,
                              attributes.get("image", ""), facts, samples, at, "", began)
 
     @staticmethod
@@ -399,7 +416,14 @@ class Watcher:
             if cid in self.unhealthy:
                 return
             self.unhealthy.add(cid)
-        self.pool.submit(self._guard, self._on_unhealthy, cid, at, only_new)
+        self.pool.submit(cid, self._guard, self._check_unhealthy, cid, at, only_new)
+
+    def _check_unhealthy(self, cid: str, at: float, only_new: bool) -> None:
+        try:
+            self._on_unhealthy(cid, at, only_new)
+        except Exception:
+            self.unhealthy.discard(cid)  # not reported after all: the next look tries again
+            raise
 
     def _on_unhealthy(self, cid: str, at: float, only_new: bool = False) -> None:
         info = self._inspect(cid)
@@ -425,10 +449,14 @@ class Watcher:
         logs, note = ([], "") if start_error else self._settled_logs(cid, started, at)
         if not logs and not start_error and (host.get("AutoRemove") or not info):
             note = f"{REMOVED} before its log could be read."  # started with --rm
+        said = [line.split(" ", 1)[-1] for line in logs]
+        clue = rules.find_clue(said)
+        needs_others = clue and clue[0] in ("cannot-connect", "cannot-find-host")
         verdict = rules.explain(rules.Facts(
-            name=name, logs=[line.split(" ", 1)[-1] for line in logs], start_error=rules.hide_secrets(start_error),
+            name=name, logs=said, start_error=rules.hide_secrets(start_error),
             memory_limit=host.get("Memory") or 0, last_memory=samples[-1][2] if samples else 0,
-            target_states=self._neighbours(labels, name), log_lost=note.startswith(REMOVED), **facts))
+            target_states=self._neighbours(labels, name) if needs_others else {},
+            log_lost=note.startswith(REMOVED), log_problem="" if note == SILENT else note, **facts))
         identity = identity_of(labels, name)[0]
         loop = self.store.deaths_since(identity, at - LOOP_WINDOW) >= LOOP_DEATHS and not start_error
         if verdict is None:
@@ -472,15 +500,16 @@ class Watcher:
 
     def _settled_logs(self, cid: str, started: float, ended: float) -> tuple[list[str], str]:
         lines, note = self._logs(cid, started, ended)
+        give_up = time.monotonic() + PATIENCE
+        while note == OFFLINE and time.monotonic() < give_up and not self.stopping.wait(1):
+            lines, note = self._logs(cid, started, ended)
         for pause in LOG_RETRIES:
-            if time.time() - ended > 10 or note.startswith(REMOVED):
+            if lines or note != SILENT or time.time() - ended > 10:
                 break
             time.sleep(pause)
             later, later_note = self._logs(cid, started, ended)
-            if len(later) >= len(lines) and not later_note.startswith(REMOVED):
+            if later:
                 lines, note = later, later_note
-            if lines:
-                break
         return lines, note
 
     def _logs(self, cid: str, started: float, ended: float) -> tuple[list[str], str]:
@@ -493,9 +522,12 @@ class Watcher:
                 cid, tail=self.settings.log_lines, timestamps=True, **window)
         except NotFound:
             return [], f"{REMOVED} before its log could be read."
-        except (APIError, OSError, DockerException) as exc:
-            reason = getattr(exc, "explanation", None) or type(exc).__name__
-            return [], f"Docker could not read the log: {reason}"
+        except APIError as exc:  # Docker answered, but refused (first: it is also a RequestException)
+            if exc.response is not None and exc.response.status_code in (502, 503, 504):
+                return [], OFFLINE  # the proxy answered, Docker behind it did not
+            return [], f"Docker could not read the log: {exc.explanation or type(exc).__name__}"
+        except (requests.RequestException, OSError, DockerException):
+            return [], OFFLINE
         lines = []
         for line in raw.decode("utf-8", "replace").splitlines():
             stamp, _, text = line.partition(" ")
@@ -507,7 +539,7 @@ class Watcher:
                 continue  # from an earlier or later run (Docker waits 0.1 s before a restart)
             text = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", text)[:2000]
             lines.append(f"{at:.3f} {rules.hide_secrets(text)}")
-        return lines, "" if lines else "The container wrote nothing to its log."
+        return lines, "" if lines else SILENT
 
     def _neighbours(self, labels: dict, own_name: str) -> dict[str, str]:
         project = labels.get("com.docker.compose.project", "")

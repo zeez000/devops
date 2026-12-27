@@ -98,6 +98,8 @@ def main() -> None:
     for name in FAST:
         docker("run", "-d", "--name", name, "--restart", "on-failure:3", PY, "sh", "-c",
                'n=0; [ -f /n ] && read n < /n; echo $((n+1)) > /n; echo "ValueError: run $n"; exit 1')
+        if name == FAST[20]:  # lose the connection to Docker in the middle of it
+            docker("restart", "-t", "1", "docker-detective-docker-proxy-1")
     time.sleep(10)
     docker("stop", *STOPS)
 
